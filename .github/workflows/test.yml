@@ -56,6 +56,7 @@ jobs:
           git init -q -b main
           printf 'node_modules\n' > .gitignore
           echo '{"name":"app"}' > package.json
+          echo '{"lockfileVersion":3}' > package-lock.json
           git add . && git -c user.name=ci -c user.email=ci@example.com commit -qm init
           mkdir node_modules && head -c 100M /dev/urandom > node_modules/big.bin
           sync; before=$(df --output=used -k /mnt/cow | tail -1)
@@ -66,3 +67,32 @@ jobs:
           test $(( after - before )) -lt 10240
           echo x >> ../app-feat/node_modules/big.bin
           ! cmp -s node_modules/big.bin ../app-feat/node_modules/big.bin
+      - name: T3 verifies shared blocks and skips a tree it cannot clone in full
+        run: |
+          set -eu
+          export T3CODE_PROJECT_ROOT=/mnt/cow/app T3CODE_WORKTREE_PATH=/mnt/cow/t3
+          cd "$T3CODE_PROJECT_ROOT"
+          git worktree remove --force ../app-feat
+          git worktree add --detach "$T3CODE_WORKTREE_PATH"
+          cd "$T3CODE_WORKTREE_PATH"
+          cli="$GITHUB_WORKSPACE/bin/lazarus.js"
+          node "$cli" hydrate --t3
+          sync
+          node "$cli" usage | grep '100.0 MiB is confirmed shared'
+          before=$(sha256sum "$T3CODE_PROJECT_ROOT/node_modules/big.bin")
+          dd if=/dev/zero of=node_modules/big.bin bs=1M count=1 conv=notrunc
+          sync
+          test "$before" = "$(sha256sum "$T3CODE_PROJECT_ROOT/node_modules/big.bin")"
+          node "$cli" usage | grep '99.0 MiB is confirmed shared'
+          head -c 1048576 /dev/urandom >> "$T3CODE_PROJECT_ROOT/node_modules/big.bin"
+          node "$cli" history | grep 'T3 .*cloned .*~100.0 MiB'
+          export T3CODE_WORKTREE_PATH=/mnt/cow/mixed
+          git worktree add --detach "$T3CODE_WORKTREE_PATH"
+          cd "$T3CODE_WORKTREE_PATH"
+          nested="$T3CODE_PROJECT_ROOT/node_modules/nested"
+          mkdir "$nested"
+          sudo mount -t tmpfs tmpfs "$nested"
+          trap 'sudo umount "$nested"' EXIT
+          echo data > "$nested/file"
+          node "$cli" hydrate --t3 | grep 'skip .*reflink'
+          test ! -e node_modules

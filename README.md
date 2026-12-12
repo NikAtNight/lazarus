@@ -63,8 +63,9 @@ Choose **Lazarus report** in T3 or run these commands in any checkout.
 * `lazarus status` shows the latest attempt for each worktree. A retry that skips existing dependencies also shows the last clone or hard link. Older worktrees start with `no recorded run`.
 * `lazarus history` shows the last 20 attempts, then totals for the past seven days. A `T3` label means the setup command received both T3 project and worktree paths. Clicking the setup action yourself in T3 can produce the same label.
 
-The disk estimate compares cloned or hard-linked data with full copies at today's
-source sizes. It includes removed worktrees. Bun and pnpm may already share
+The disk estimate compares cloned or hard-linked data with full copies at setup
+time. Later edits and worktree removal leave the estimate unchanged. Older runs
+without a recorded size show `size unavailable`. Bun and pnpm may already share
 files across installs. Use `lazarus usage` to check what's shared now.
 
 Lazarus measures setup time. To estimate time saved, set the duration of a
@@ -76,8 +77,9 @@ report shows `Time saved unknown`. See [how the report works](docs/how-it-works.
 
 Run `lazarus usage` to see dependencies and build output across the repo's
 worktrees. A 500 MiB folder cloned into three worktrees can appear four times.
-Lazarus counts the data once when the files have matching APFS clone IDs or are hard links.
-The estimate excludes filesystem overhead and cannot detect partially shared files.
+Lazarus checks hard links, APFS clone IDs on macOS and overlapping shared
+file ranges on Linux. If the system cannot confirm sharing, the report flags
+the missing measurements. The estimate excludes filesystem overhead.
 
 Use `lazarus gc` to preview tool caches unused for 14 days. Stop active builds,
 review the paths, then use `lazarus gc --apply` to rescan and remove eligible
@@ -174,7 +176,7 @@ changes apply right away. All keys are optional:
 
 ## Limits
 
-- It needs a copy-on-write disk to share space: APFS, Btrfs, or XFS. On others, pnpm and bun repos install and npm and yarn repos copy.
+- Automatic T3 setup requires copy-on-write support across the dependency tree. If a nested Linux mount rejects cloning, T3 skips the batch. Manual setup can fall back to a copy.
 - `du` counts a clone at full size. Compare `df` before and after to see what a worktree costs.
 - Native build output inside `node_modules`, such as Xcode `.DerivedData`, keeps the main checkout's paths.
 - Stopping only the process on a port can leave a watcher like `tsx watch` running. Stop the `lazarus run` process, or use `lazarus rm`.

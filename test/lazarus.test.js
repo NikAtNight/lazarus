@@ -51,6 +51,20 @@ function put(root, path, content = '') {
   writeFileSync(join(root, path), content);
 }
 
+// Tests that force a successful probe also need a simulated clone on ext4.
+function simulateLinuxClone(t, root) {
+  if (process.platform !== 'linux') return;
+  const bin = join(root, 'test-bin');
+  const original = process.env.PATH;
+  put(bin, 'cp', `#!/bin/sh
+if [ "$2" = --reflink=always ]; then shift 2; set -- -RP "$@"; fi
+exec /usr/bin/cp "$@"
+`);
+  chmodSync(join(bin, 'cp'), 0o755);
+  process.env.PATH = bin + ':' + original;
+  t.after(() => { process.env.PATH = original; });
+}
+
 // A repo at <tmp>/app with two commits. The first has no packages/a. The working
 // copy then gets the ignored files a real project has: dependencies, env, build output.
 function makeRepo(t) {
@@ -138,6 +152,7 @@ test('init preserves T3 actions and settings and refuses to replace another setu
 
 test('status keeps clone evidence on a retry but does not assign it to a reused path', async (t) => {
   const { repo, root } = makeRepo(t);
+  simulateLinuxClone(t, root);
   const dest = join(root, 'topic');
   assert.match((await lazarus(repo, 'history')).stdout, /No recorded Lazarus runs/);
   git(repo, 'worktree', 'add', '-q', '-b', 'topic', dest);
@@ -175,7 +190,8 @@ test('history distinguishes T3 skips and setup failures without copying error te
 });
 
 test('history estimates only shared data, skips tool caches and requires a complete reuse for timing', async (t) => {
-  const { repo } = makeRepo(t);
+  const { repo, root } = makeRepo(t);
+  simulateLinuxClone(t, root);
   put(repo, 'node_modules/.cache/large', 'x'.repeat(50000));
   git(repo, 'config', '--local', 'lazarus.installMs', '30000');
   add(repo, 'copied', { install: false, canClone: () => false });
@@ -191,8 +207,14 @@ test('history estimates only shared data, skips tool caches and requires a compl
   assert.ok(stdout.includes(`Estimated data avoided vs full copies   ${bytes} B`));
   git(repo, 'config', '--local', 'lazarus.installMs', '1');
   assert.match((await lazarus(repo, 'history')).stdout, /Estimated time lost/);
+  put(repo, 'node_modules/pkg/cli.js', 'larger original');
+  assert.ok((await lazarus(repo, 'history')).stdout.includes(`~${bytes} B`));
   rmSync(join(repo, 'node_modules'), { recursive: true });
-  assert.match((await lazarus(repo, 'history')).stdout, /size unavailable/);
+  assert.ok((await lazarus(repo, 'history')).stdout.includes(`~${bytes} B`));
+  const { bytes: recorded, ...legacy } = runs[0];
+  assert.equal(recorded, bytes);
+  put(repo, '.git/lazarus-history.jsonl', JSON.stringify(legacy));
+  assert.match((await lazarus(repo, 'history')).stdout, /cloned .*size unavailable/);
 });
 
 test('weekly totals cover more than the recent rows and tolerate an interrupted write', async (t) => {
@@ -223,6 +245,7 @@ test('an unsafe journal cannot redirect writes or prevent setup', async (t) => {
 
 test('T3 clones only ignored dependencies and keeps agent edits on retry', async (t) => {
   const { root, repo } = makeRepo(t);
+  simulateLinuxClone(t, root);
   const dest = join(root, 't3 worktree');
   git(repo, 'worktree', 'add', '-q', '--detach', dest);
   put(repo, 'lazarus.json', '{"clone":["dist"]}');
@@ -260,6 +283,7 @@ test('T3 leaves mismatched inputs alone, including workspace changes', async (t)
 
 test('a T3 retry discards only abandoned staging directories', async (t) => {
   const { root, repo } = makeRepo(t);
+  simulateLinuxClone(t, root);
   const dest = join(root, 'retry');
   git(repo, 'worktree', 'add', '-q', '--detach', dest);
   const dir = git(dest, 'rev-parse', '--absolute-git-dir');
@@ -278,6 +302,56 @@ test('a T3 retry discards only abandoned staging directories', async (t) => {
   assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith('lazarus-clone-')), [live]);
   assert.ok(existsSync(join(dest, stale, 'important')));
   assert.ok(existsSync(join(dest, 'node_modules/pkg/cli.js')));
+});
+
+test('T3 never follows linked directories when rewriting nested bin shims', (t) => {
+  const { root, repo } = makeRepo(t);
+  simulateLinuxClone(t, root);
+  const dest = join(root, 'linked');
+  git(repo, 'worktree', 'add', '-q', '--detach', dest);
+  const text = `export NODE_PATH="${repo}/node_modules"\n`;
+  put(repo, 'original/.bin/tool', text);
+  for (const name of ['.pnpm/pkg/node_modules/.bin', '.pnpm/alt/node_modules', 'pkg/node_modules', '@scope/lib/node_modules']) {
+    const path = join(repo, 'node_modules', name);
+    mkdirSync(dirname(path), { recursive: true });
+    symlinkSync(join(repo, 'original', name.endsWith('.bin') ? '.bin' : ''), path);
+  }
+  hydrate(dest, { t3: true, canClone: () => true });
+  assert.equal(readFileSync(join(repo, 'original/.bin/tool'), 'utf8'), text);
+  assert.ok(lstatSync(join(dest, 'node_modules/.pnpm/pkg/node_modules/.bin')).isSymbolicLink());
+});
+
+test('Linux rejects a partial reflink without publishing it or claiming savings', { skip: process.platform !== 'linux' }, async (t) => {
+  const { root, repo } = makeRepo(t);
+  const dest = join(root, 'retry');
+  git(repo, 'worktree', 'add', '-q', '--detach', dest);
+  const path = process.env.PATH;
+  put(root, 'bin/cp', `#!/bin/sh
+if [ "$2" = --reflink=always ]; then
+  awk 'BEGIN {for (i=0; i<18000; i++) print "cp: failed to clone target from source: Invalid cross-device link"}' >&2
+  exit 1
+fi
+exec /usr/bin/cp "$@"
+`);
+  chmodSync(join(root, 'bin/cp'), 0o755);
+  process.env.PATH = join(root, 'bin') + ':' + path;
+  t.after(() => { process.env.PATH = path; });
+  const options = { canClone: () => true };
+  hydrate(dest, { ...options, t3: true });
+  assert.ok(!existsSync(join(dest, 'node_modules')));
+  assert.ok(!existsSync(join(dest, 'packages/a/node_modules')));
+  assert.match((await lazarus(dest, 'history')).stdout, /skipped .*reflink/);
+  const manual = add(repo, 'manual', { ...options, install: false });
+  assert.equal(readFileSync(join(manual, 'node_modules/pkg/cli.js'), 'utf8'), 'original');
+  assert.equal(readHistory(join(repo, '.git'))[0].result, 'copied');
+  put(root, 'bin/cp', `#!/bin/sh
+echo "cp: failed to clone 'target' from 'source': Operation not supported" >&2
+echo "cp: Permission denied" >&2
+exit 1
+`);
+  assert.throws(() => hydrate(dest, { ...options, t3: true }), /Permission denied/);
+  assert.ok(!existsSync(join(dest, 'node_modules')));
+  assert.equal(readHistory(join(repo, '.git'))[0].result, 'failed');
 });
 
 test('usage counts shared data once and skips symlinks and unrelated output', async (t) => {
