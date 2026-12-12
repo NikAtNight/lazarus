@@ -1,8 +1,21 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { add, dev, hydrate, list, port, remove, run } from '../lib/lazarus.js';
+import { add, dev, doctor, hydrate, init, list, port, remove, run } from '../lib/lazarus.js';
+import { gc, usage } from '../lib/storage.js';
 
 const USAGE = `Usage:
+  lazarus init
+      Add a setup action to this checkout's t3.json.
+
+  lazarus doctor
+      Check the stack, dependencies and copy-on-write support.
+
+  lazarus usage
+      Estimate dependency and build data shared across this repo's worktrees.
+
+  lazarus gc [--apply]
+      Preview ignored tool caches unused for 14 days. Only --apply removes them.
+
   lazarus add <branch> [path] [--base <ref>] [--no-install]
       Create a worktree for <branch> and clone node_modules and .env files
       into it from the main checkout. Default path: ../<repo>-<branch>.
@@ -25,8 +38,9 @@ const USAGE = `Usage:
   lazarus port
       Print this worktree's first port. It owns that port and the next 9.
 
-  lazarus hydrate [--no-install]
+  lazarus hydrate [--no-install | --t3]
       Do the clone step for the existing worktree you are in.
+      --t3 only clones matching dependencies. No secrets, extra paths or installs.
 
 Ports start at 3000 for the main checkout, 3010 for the first worktree, and so
 on. Settings live in lazarus.json in the main checkout:
@@ -59,6 +73,8 @@ try {
       options: {
         base: { type: 'string' },
         'no-install': { type: 'boolean' },
+        t3: { type: 'boolean' },
+        apply: { type: 'boolean' },
         force: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -68,6 +84,19 @@ try {
 
     if (values.help) {
       console.log(USAGE);
+    } else if (values.t3 && command !== 'hydrate') {
+      throw new Error('--t3 is only for hydrate.');
+    } else if (values.apply && command !== 'gc') {
+      throw new Error('--apply is only for gc.');
+    } else if (command === 'gc') {
+      if (name || values.force || values.base || values['no-install']) throw new Error('Usage: lazarus gc [--apply]');
+      gc(cwd, values.apply, console.log);
+    } else if (command === 'usage') {
+      usage(cwd, console.log);
+    } else if (command === 'init') {
+      console.log(init(cwd));
+    } else if (command === 'doctor') {
+      console.log(doctor(cwd));
     } else if (command === 'add' && name) {
       const dest = add(cwd, name, { path, base: values.base, ...options });
       console.log(`ready   ${dest}`);
@@ -78,7 +107,7 @@ try {
     } else if (command === 'dev') {
       process.exitCode = await dev(cwd, { log: console.error });
     } else if (command === 'hydrate') {
-      hydrate(cwd, options);
+      hydrate(cwd, { ...options, t3: values.t3 });
     } else if (command === 'port') {
       console.log(port(cwd));
     } else {

@@ -16,6 +16,45 @@ It never overwrites a file or folder the worktree already has. It skips a nested
 
 After cloning, lazarus compares the worktree's lockfile with the main checkout's. If they match, it's done. If they differ, it runs the package manager that owns the lockfile (`npm`, `pnpm`, `yarn`, or `bun`), which only has to fetch the packages that changed.
 
+### T3 setup
+
+`lazarus init` writes a project action with `runOnWorktreeCreate` set to true
+and `async` set to false. It keeps existing settings and refuses to replace a
+different setup action. Running it again leaves a matching action alone.
+
+`lazarus hydrate --t3` requires a linked checkout, a tracked root manifest
+and a supported lockfile. It compares the tracked package manifests, lockfiles,
+pnpm workspace file, Bun config and Yarn config across both checkouts.
+Keep the main checkout's installed packages up to date. Matching files cannot
+prove an earlier install succeeded.
+
+The action skips installs, hard links, extra paths and environment files. Each
+dependency folder is prepared in the worktree's private Git directory, then
+renamed into place. A retry removes staging folders left by exited processes.
+It skips folders that already exist. It does not replace a stale installation.
+
+### Storage and cleanup
+
+`lazarus usage` scans ignored dependency folders, Turbo and Next.js caches, Swift
+package builds, Cargo targets and local Xcode DerivedData. It skips symlinks.
+Each repeated file contributes its logical size to the shared count. On macOS,
+Lazarus checks APFS clone IDs with the system Perl. Elsewhere, or when clone
+IDs are unavailable, it recognizes hard links by device and inode. Reflinks on
+Linux, shared blocks after a partial write, compression and files outside this
+repo can all affect actual disk use.
+
+`lazarus gc` checks the main checkout and linked worktrees. It considers
+only ignored `node_modules/.cache`, `node_modules/.vite`, `.turbo/cache` and
+`.next/cache` directories. It skips locked, moved or dirty checkouts and those
+with a recorded `lazarus run` process. A recent file read or modification,
+a recent directory change, a symlink, a nested `.git` or an environment file
+keeps the entire cache. Filesystems can delay access timestamps.
+
+The default is a preview. `--apply` checks again and deletes eligible cache
+directories. Run it when no other tools are using those directories. Native
+builds can embed absolute paths and include local artifacts, so Lazarus only
+measures them. It does not clean global package stores or Xcode's global cache.
+
 ## Disks that can't clone
 
 Cloning needs a copy-on-write filesystem: APFS on macOS, or Btrfs or XFS with reflinks on Linux. ext4, the usual Linux default, can't do it. Neither can a worktree on a different volume from the main checkout. lazarus tests this with one small file, then picks a way to fill `node_modules`:

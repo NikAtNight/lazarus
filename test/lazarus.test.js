@@ -6,6 +6,7 @@ import {
   appendFileSync,
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -16,6 +17,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -97,6 +99,154 @@ async function waitFor(condition, what) {
 }
 
 const lazarus = (cwd, ...args) => promisify(execFile)('node', [BIN, ...args], { cwd });
+
+test('init preserves T3 actions and settings and refuses to replace another setup', async (t) => {
+  const { repo } = makeRepo(t);
+  const file = join(repo, 't3.json');
+  const original = { iconPath: 'icon.png', scripts: [{ name: 'Test', command: 'npm test' }] };
+  put(repo, 't3.json', JSON.stringify(original));
+  await lazarus(repo, 'init');
+  const result = JSON.parse(readFileSync(file, 'utf8'));
+  const action = result.scripts.pop();
+  assert.deepEqual(result, original);
+  assert.equal(action.command, 'lazarus hydrate --t3');
+  assert.equal(action.async, false);
+  assert.equal(action.runOnWorktreeCreate, true);
+  assert.match((await lazarus(repo, 'init')).stdout, /already configured/);
+  const conflict = '{"scripts":[{"name":"Setup","runOnWorktreeCreate":true,"command":"npm ci"}]}';
+  put(repo, 't3.json', conflict);
+  await assert.rejects(lazarus(repo, 'init'), /Existing T3 setup/);
+  assert.equal(readFileSync(file, 'utf8'), conflict);
+  rmSync(file);
+  symlinkSync('package.json', file);
+  await assert.rejects(lazarus(repo, 'init'), /regular t3.json/);
+});
+
+test('T3 clones only ignored dependencies and keeps agent edits on retry', async (t) => {
+  const { root, repo } = makeRepo(t);
+  const dest = join(root, 't3 worktree');
+  git(repo, 'worktree', 'add', '-q', '--detach', dest);
+  put(repo, 'lazarus.json', '{"clone":["dist"]}');
+  const options = { t3: true, canClone: () => true };
+  assert.match((await lazarus(repo, 'hydrate', '--t3')).stdout, /main checkout/);
+  hydrate(dest, { t3: true, canClone: () => false });
+  assert.ok(!existsSync(join(dest, 'node_modules')));
+  hydrate(dest, options);
+  for (const file of ['dist', '.env', 'packages/a/.env.local', 'node_modules/.vite']) {
+    assert.ok(!existsSync(join(dest, file)), file);
+  }
+  assert.ok(existsSync(join(dest, 'packages/a/node_modules/dep/index.js')));
+  put(dest, 'node_modules/pkg/cli.js', 'mine');
+  hydrate(dest, options);
+  assert.equal(readFileSync(join(dest, 'node_modules/pkg/cli.js'), 'utf8'), 'mine');
+  assert.equal(readFileSync(join(repo, 'node_modules/pkg/cli.js'), 'utf8'), 'original');
+  assert.equal(git(dest, 'status', '--porcelain'), '');
+});
+
+test('T3 leaves mismatched inputs alone, including workspace changes', async (t) => {
+  const { root, repo } = makeRepo(t);
+  const dest = join(root, 'other');
+  git(repo, 'worktree', 'add', '-q', '--detach', dest);
+  assert.match((await lazarus(repo, 'doctor')).stdout, /Stack: npm/);
+  for (const path of ['package-lock.json', 'packages/a/package.json']) {
+    put(dest, path, '{}');
+    assert.match((await lazarus(dest, 'hydrate', '--t3')).stdout, /inputs differ/);
+    assert.ok(!existsSync(join(dest, 'node_modules')));
+    git(dest, 'restore', path);
+  }
+  put(dest, '.gitignore', '.env*\n');
+  hydrate(dest, { t3: true, canClone: () => true });
+  assert.ok(!existsSync(join(dest, 'node_modules')));
+});
+
+test('a T3 retry discards only abandoned staging directories', async (t) => {
+  const { root, repo } = makeRepo(t);
+  const dest = join(root, 'retry');
+  git(repo, 'worktree', 'add', '-q', '--detach', dest);
+  const dir = git(dest, 'rev-parse', '--absolute-git-dir');
+  const exited = execFileSync('node', ['-p', 'process.pid'], { encoding: 'utf8' }).trim();
+  const stale = `lazarus-clone-${exited}-ABC123`;
+  const live = `lazarus-clone-${process.pid}-DEF456`;
+  put(dir, stale + '/node_modules/partial');
+  put(dir, live + '/node_modules/partial');
+  put(dest, stale + '/important');
+  const { stdout } = await promisify(execFile)('node', [BIN, 'hydrate', '--t3'], {
+    cwd: dest, env: { ...process.env, T3CODE_WORKTREE_PATH: join(root, 'missing') },
+  });
+  assert.match(stdout, /paths do not match/);
+  assert.ok(!existsSync(join(dest, 'node_modules')));
+  hydrate(dest, { t3: true, canClone: () => true });
+  assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith('lazarus-clone-')), [live]);
+  assert.ok(existsSync(join(dest, stale, 'important')));
+  assert.ok(existsSync(join(dest, 'node_modules/pkg/cli.js')));
+});
+
+test('usage counts shared data once and skips symlinks and unrelated output', async (t) => {
+  const { root, repo } = makeRepo(t);
+  const other = join(root, 'other');
+  git(repo, 'worktree', 'add', '-q', '--detach', other);
+  mkdirSync(join(other, 'node_modules'));
+  put(repo, 'node_modules/big', 'x'.repeat(4096));
+  linkSync(join(repo, 'node_modules/big'), join(other, 'node_modules/big'));
+  symlinkSync(repo, join(other, 'node_modules/loop'));
+  put(repo, 'src-tauri/Cargo.toml');
+  put(repo, 'src-tauri/target/debug/example', 'bin');
+  appendFileSync(join(repo, '.gitignore'), 'target/\n');
+  const { stdout } = await lazarus(repo, 'usage');
+  assert.match(stdout, /node_modules +4.0 KiB logical, 4.0 KiB already counted/);
+  assert.match(stdout, /src-tauri\/target +3 B/);
+  assert.doesNotMatch(stdout, /dist\//);
+});
+
+function oldCache(root, path) {
+  put(root, join(path, 'cache.bin'), 'old');
+  const old = new Date(Date.now() - 16 * 86400000);
+  utimesSync(join(root, path, 'cache.bin'), old, old);
+  utimesSync(join(root, path), old, old);
+}
+
+test('gc previews stale caches, keeps recent reads and never removes worktrees or dependencies', async (t) => {
+  const { repo } = makeRepo(t);
+  const dest = add(repo, 'old', { install: false });
+  const cache = 'node_modules/.cache';
+  oldCache(dest, cache);
+  oldCache(repo, cache);
+  const recentlyUsed = join(repo, cache, 'cache.bin');
+  utimesSync(recentlyUsed, new Date(), new Date(0));
+  const preview = await lazarus(repo, 'gc');
+  assert.ok(preview.stdout.includes('would remove  ' + join(dest, cache)));
+  assert.ok(existsSync(join(dest, cache)));
+  await assert.rejects(lazarus(repo, 'gc', '--apply', 'unknown'), /Usage/);
+  await lazarus(repo, 'gc', '--apply');
+  assert.ok(!existsSync(join(dest, cache)));
+  assert.ok(existsSync(recentlyUsed));
+  assert.ok(existsSync(join(dest, 'node_modules/pkg/cli.js')));
+  assert.ok(existsSync(join(dest, '.env')));
+});
+
+test('gc protects locked and dirty worktrees, symlinks and private files', async (t) => {
+  const { root, repo } = makeRepo(t);
+  const dest = add(repo, 'locked', { install: false });
+  const cache = 'node_modules/.cache';
+  oldCache(dest, cache);
+  git(repo, 'worktree', 'lock', dest);
+  oldCache(repo, cache);
+  put(repo, 'unfinished.txt');
+  await lazarus(repo, 'gc', '--apply');
+  assert.ok(existsSync(join(dest, cache)));
+  assert.ok(existsSync(join(repo, cache)));
+  rmSync(join(repo, 'unfinished.txt'));
+  const outside = join(root, 'outside');
+  oldCache(outside, '.cache');
+  symlinkSync(outside, join(repo, 'node_modules/link'));
+  symlinkSync(join(outside, '.cache'), join(repo, 'packages/a/node_modules/.cache'));
+  put(repo, join(cache, '.env.local'), 'private');
+  utimesSync(join(repo, cache, '.env.local'), 1, 1);
+  utimesSync(join(repo, cache), 1, 1);
+  await lazarus(repo, 'gc', '--apply');
+  assert.ok(existsSync(join(outside, '.cache/cache.bin')));
+  assert.ok(existsSync(join(repo, cache, '.env.local')));
+});
 
 test('add creates a worktree with its own runnable copy of dependencies and env files', (t) => {
   const { root, repo } = makeRepo(t);
