@@ -9,6 +9,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -30,6 +31,8 @@ import {
   list,
   port,
   readConfig,
+  remove,
+  run,
   slot,
 } from '../lib/lazarus.js';
 
@@ -410,4 +413,135 @@ test('hardlink mode shares node_modules files but never .env files or rewritten 
   assert.equal(readFileSync(join(dest, shim), 'utf8'), `export NODE_PATH="${dest}/node_modules/.pnpm"\n`);
   assert.equal(readFileSync(join(repo, shim), 'utf8'), mainShim, "main's shim is untouched");
   assert.equal(existsSync(join(repo, 'node_modules/.vite')), true, "main's cache is untouched");
+});
+
+test('entry-by-entry cloning keeps top-level pnpm and workspace symlinks as symlinks', (t) => {
+  const { repo } = makeRepo(t);
+  put(repo, 'node_modules/.pnpm/dep@1.0.0/node_modules/dep/index.js', 'dep');
+  symlinkSync('.pnpm/dep@1.0.0/node_modules/dep', join(repo, 'node_modules/dep'));
+  symlinkSync('../packages/a', join(repo, 'node_modules/workspace-a'));
+  symlinkSync('missing-target', join(repo, 'node_modules/dangling'));
+
+  const dest = add(repo, 'symlinks', { install: false });
+
+  assert.ok(lstatSync(join(dest, 'node_modules/dep')).isSymbolicLink(), 'pnpm dep stays a symlink');
+  assert.equal(readlinkSync(join(dest, 'node_modules/dep')), '.pnpm/dep@1.0.0/node_modules/dep');
+  assert.ok(lstatSync(join(dest, 'node_modules/workspace-a')).isSymbolicLink(), 'workspace link stays a symlink');
+  assert.equal(readlinkSync(join(dest, 'node_modules/workspace-a')), '../packages/a');
+  assert.ok(lstatSync(join(dest, 'node_modules/dangling')).isSymbolicLink(), 'broken symlink is preserved');
+  assert.equal(readlinkSync(join(dest, 'node_modules/dangling')), 'missing-target');
+  assert.equal(existsSync(join(dest, 'node_modules/.vite')), false);
+});
+
+test('retargetBinShims updates shims across direct, pnpm store, and nested scoped node_modules', (t) => {
+  const { repo } = makeRepo(t);
+  const paths = [
+    'node_modules/.bin/root-tool',
+    'node_modules/.pnpm/node_modules/.bin/hoisted-tool',
+    'node_modules/.pnpm/dep@1.0.0/node_modules/.bin/store-tool',
+    'node_modules/pkg/node_modules/.bin/nested-tool',
+    'node_modules/@scope/lib/node_modules/.bin/scoped-tool',
+  ];
+  for (const rel of paths) {
+    put(repo, rel, `#!/bin/sh\nNODE_PATH="${repo}/node_modules/.pnpm"\n`);
+    chmodSync(join(repo, rel), 0o755);
+  }
+
+  const dest = add(repo, 'shims', { install: false });
+
+  for (const rel of paths) {
+    assert.equal(
+      readFileSync(join(dest, rel), 'utf8'),
+      `#!/bin/sh\nNODE_PATH="${dest}/node_modules/.pnpm"\n`,
+      `${rel} points to worktree`,
+    );
+    assert.equal(
+      readFileSync(join(repo, rel), 'utf8'),
+      `#!/bin/sh\nNODE_PATH="${repo}/node_modules/.pnpm"\n`,
+      `${rel} in main is untouched`,
+    );
+  }
+});
+
+test('parallel cp handles large node_modules splits in copy and hardlink modes', (t) => {
+  const { repo } = makeRepo(t);
+  for (let i = 0; i < 24; i++) {
+    put(repo, `node_modules/pkg-${i}/index.js`, `pkg-${i}`);
+  }
+  symlinkSync('../packages/a', join(repo, 'node_modules/workspace-a'));
+
+  const copied = add(repo, 'big-copy', { install: false, canClone: () => false });
+  assert.equal(readFileSync(join(copied, 'node_modules/pkg-23/index.js'), 'utf8'), 'pkg-23');
+  assert.ok(lstatSync(join(copied, 'node_modules/workspace-a')).isSymbolicLink());
+  assert.equal(existsSync(join(copied, 'node_modules/.vite')), false);
+
+  put(repo, 'lazarus.json', '{ "hardlink": true }');
+  const linked = add(repo, 'big-link', { install: false, canClone: () => false });
+  assert.equal(
+    statSync(join(linked, 'node_modules/pkg-23/index.js')).ino,
+    statSync(join(repo, 'node_modules/pkg-23/index.js')).ino,
+  );
+  assert.ok(lstatSync(join(linked, 'node_modules/workspace-a')).isSymbolicLink());
+});
+
+test('rm detaches large node_modules and restores it if the worktree is dirty', async (t) => {
+  const { root, repo } = makeRepo(t);
+  for (let i = 0; i < 24; i++) {
+    put(repo, `node_modules/pkg-${i}/index.js`, `pkg-${i}`);
+  }
+  const dest = add(repo, 'big-rm', { install: false });
+
+  // Dirty the worktree: remove must refuse and keep node_modules intact.
+  put(dest, 'package.json', '{"name":"dirty"}');
+  await assert.rejects(remove(repo, 'big-rm'), /modified or untracked files/);
+  assert.equal(readFileSync(join(dest, 'node_modules/pkg-23/index.js'), 'utf8'), 'pkg-23');
+
+  // With --force, worktree is removed immediately and background trash cleans up.
+  await remove(repo, 'big-rm', { force: true });
+  assert.equal(existsSync(dest), false);
+  await waitFor(
+    () => !readdirSync(root).some((name) => name.startsWith('.lazarus-trash-')),
+    'background trash cleanup',
+  );
+});
+
+test('rm stops a shell-wrapped lazarus dev server and run cleans up signal listeners', async (t) => {
+  const { repo } = makeRepo(t);
+  const dest = add(repo, 'dev-stop', { install: false });
+  const expected = await useFreePort(repo, {
+    dev: `FOO=1 node -e 'require("node:http").createServer((_, res) => res.end("ok")).listen(process.env.PORT, "127.0.0.1")' && true`,
+  });
+
+  // Verify programmatic run() removes its signal listeners on exit.
+  const before = process.listenerCount('SIGTERM');
+  assert.equal(await run(dest, ['node', '-e', 'process.exit(0)']), 0);
+  assert.equal(process.listenerCount('SIGTERM'), before);
+
+  // Start via `lazarus dev` (shell: true) and verify `lazarus rm` kills the whole group.
+  const server = spawn('node', [BIN, 'dev'], { cwd: dest, stdio: 'ignore' });
+  t.after(() => server.kill());
+  const exited = new Promise((done) => server.once('exit', done));
+  await waitFor(async () => (await list(repo)).find((tree) => tree.branch === 'dev-stop')?.up, 'dev server');
+
+  await remove(repo, 'dev-stop');
+  await exited;
+  const probe = createServer().listen(expected, '127.0.0.1');
+  await new Promise((done, fail) => probe.once('listening', done).once('error', fail));
+  probe.close();
+});
+
+test('sharedPaths ignores large uncollapsed directories with gitignore negation rules', (t) => {
+  const { repo } = makeRepo(t);
+  put(repo, '.gitignore', 'node_modules\n.env*\ndist/*\n!dist/.gitkeep\n');
+  put(repo, 'dist/.gitkeep', '');
+  git(repo, 'add', '.gitignore', 'dist/.gitkeep');
+  git(repo, 'commit', '-q', '-m', 'negated dist');
+  for (let i = 0; i < 50; i++) {
+    put(repo, `dist/chunk-${i}.js`, 'built');
+  }
+
+  const dest = add(repo, 'negated', { install: false });
+  assert.equal(existsSync(join(dest, 'dist/chunk-0.js')), false);
+  assert.equal(readFileSync(join(dest, '.env'), 'utf8'), 'SECRET=1');
+  assert.equal(readFileSync(join(dest, 'node_modules/pkg/cli.js'), 'utf8'), 'original');
 });
