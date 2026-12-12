@@ -24,6 +24,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { readHistory } from '../lib/history.js';
 import {
   add,
   dependencyMode,
@@ -107,11 +108,24 @@ test('init preserves T3 actions and settings and refuses to replace another setu
   put(repo, 't3.json', JSON.stringify(original));
   await lazarus(repo, 'init');
   const result = JSON.parse(readFileSync(file, 'utf8'));
+  const report = result.scripts.pop();
+  assert.equal(report.command, 'lazarus status && lazarus history');
+  assert.equal(report.runOnWorktreeCreate, false);
   const action = result.scripts.pop();
   assert.deepEqual(result, original);
   assert.equal(action.command, 'lazarus hydrate --t3');
   assert.equal(action.async, false);
   assert.equal(action.runOnWorktreeCreate, true);
+  assert.match((await lazarus(repo, 'init')).stdout, /already configured/);
+  put(repo, 't3.json', JSON.stringify({ scripts: [action] }));
+  await lazarus(repo, 'init');
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).scripts, [action, report]);
+  put(repo, 't3.json', JSON.stringify({ scripts: [{ ...report, command: 'custom' }] }));
+  await assert.rejects(lazarus(repo, 'init'), /different command/);
+  const busy = Array.from({ length: 49 }, (_, i) => ({ name: `Test ${i}`, command: 'npm test' }));
+  put(repo, 't3.json', JSON.stringify({ scripts: busy }));
+  assert.match((await lazarus(repo, 'init')).stdout, /No room for the report/);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).scripts, [...busy, action]);
   assert.match((await lazarus(repo, 'init')).stdout, /already configured/);
   const conflict = '{"scripts":[{"name":"Setup","runOnWorktreeCreate":true,"command":"npm ci"}]}';
   put(repo, 't3.json', conflict);
@@ -120,6 +134,91 @@ test('init preserves T3 actions and settings and refuses to replace another setu
   rmSync(file);
   symlinkSync('package.json', file);
   await assert.rejects(lazarus(repo, 'init'), /regular t3.json/);
+});
+
+test('status keeps clone evidence on a retry but does not assign it to a reused path', async (t) => {
+  const { repo, root } = makeRepo(t);
+  const dest = join(root, 'topic');
+  assert.match((await lazarus(repo, 'history')).stdout, /No recorded Lazarus runs/);
+  git(repo, 'worktree', 'add', '-q', '-b', 'topic', dest);
+  const options = { t3: true, canClone: () => true };
+  hydrate(dest, options);
+  hydrate(dest, options);
+  const status = (await lazarus(dest, 'status')).stdout;
+  assert.match(status, /\* topic .*\n.*skipped .*already there\n.*Last reuse .*cloned/);
+  const { stdout } = await lazarus(repo, 'history');
+  assert.match(stdout, /2 runs .*1 skipped, 1 cloned/s);
+  assert.match(stdout, /Time saved unknown/);
+  const journal = join(repo, '.git/lazarus-history.jsonl');
+  assert.equal(statSync(journal).mode & 0o077, 0);
+  assert.doesNotMatch(readFileSync(journal, 'utf8'), /SECRET|\.env/);
+  git(repo, 'worktree', 'remove', '--force', dest);
+  git(repo, 'worktree', 'add', '-q', dest, 'topic');
+  assert.doesNotMatch((await lazarus(dest, 'status')).stdout, /cloned|skipped/);
+  assert.match((await lazarus(dest, 'history')).stdout, /topic .*cloned/);
+});
+
+test('history distinguishes T3 skips and setup failures without copying error text', async (t) => {
+  const { repo, root } = makeRepo(t);
+  const dest = join(root, 'linked');
+  git(repo, 'worktree', 'add', '-q', '--detach', dest);
+  put(dest, 'package.json', '{}');
+  const env = { ...process.env, T3CODE_PROJECT_ROOT: repo, T3CODE_WORKTREE_PATH: dest };
+  await promisify(execFile)('node', [BIN, 'hydrate', '--t3'], { cwd: dest, env });
+  put(repo, 'lazarus.json', '{"private": "sample"}');
+  await assert.rejects(lazarus(dest, 'hydrate'), /unknown key/);
+  const { stdout } = await lazarus(dest, 'history');
+  assert.match(stdout, /T3  skipped .*inputs differ/);
+  assert.match(stdout, /hydrate  failed .*reading lazarus.json/);
+  assert.match(stdout, /2 runs \(1 T3\)/);
+  assert.doesNotMatch(readFileSync(join(repo, '.git/lazarus-history.jsonl'), 'utf8'), /private|sample/);
+});
+
+test('history estimates only shared data, skips tool caches and requires a complete reuse for timing', async (t) => {
+  const { repo } = makeRepo(t);
+  put(repo, 'node_modules/.cache/large', 'x'.repeat(50000));
+  git(repo, 'config', '--local', 'lazarus.installMs', '30000');
+  add(repo, 'copied', { install: false, canClone: () => false });
+  add(repo, 'cloned', { canClone: () => true });
+  const { stdout } = await lazarus(repo, 'history');
+  assert.match(stdout, /add  copied/);
+  assert.match(stdout, /Estimated data avoided vs full copies +\d+ B/);
+  assert.match(stdout, /Estimated time saved .*vs 1 install at 30\.00s/);
+  const runs = readHistory(join(repo, '.git'));
+  assert.equal(runs.length, 2);
+  const bytes = 8 + 6 + statSync(join(repo, 'packages/a/node_modules/.bin/tool')).size;
+  assert.ok(stdout.includes(`~${bytes} B`));
+  assert.ok(stdout.includes(`Estimated data avoided vs full copies   ${bytes} B`));
+  git(repo, 'config', '--local', 'lazarus.installMs', '1');
+  assert.match((await lazarus(repo, 'history')).stdout, /Estimated time lost/);
+  rmSync(join(repo, 'node_modules'), { recursive: true });
+  assert.match((await lazarus(repo, 'history')).stdout, /size unavailable/);
+});
+
+test('weekly totals cover more than the recent rows and tolerate an interrupted write', async (t) => {
+  const { repo } = makeRepo(t);
+  const file = join(repo, '.git/lazarus-history.jsonl');
+  const entries = Array.from({ length: 22 }, (_, n) => JSON.stringify({
+    id: String(n), at: Date.now() - (n ? n : 8 * 86400000), source: 'T3', tree: 'old',
+    worktree: 'old', result: n === 1 ? 'unfinished' : 'skipped', ms: 0, folders: [], reason: 'test',
+  }));
+  writeFileSync(file, entries.join('\n') + '\n{"incomplete":');
+  hydrate(repo, { t3: true });
+  const { stdout, stderr } = await lazarus(repo, 'history');
+  assert.match(stderr, /Ignored 1 invalid/);
+  assert.equal(stdout.match(/old  \d/g).length, 19);
+  assert.match(stdout, /22 runs \(21 T3\)/);
+  assert.match(stdout, /1 unfinished/);
+});
+
+test('an unsafe journal cannot redirect writes or prevent setup', async (t) => {
+  const { repo } = makeRepo(t);
+  symlinkSync('../.env', join(repo, '.git/lazarus-history.jsonl'));
+  const { stderr, stdout } = await lazarus(repo, 'hydrate', '--t3');
+  assert.match(stdout, /main checkout/);
+  assert.match(stderr, /could not start recording/);
+  assert.equal(readFileSync(join(repo, '.env'), 'utf8'), 'SECRET=1');
+  await assert.rejects(lazarus(repo, 'history'), /Unsafe Lazarus history/);
 });
 
 test('T3 clones only ignored dependencies and keeps agent edits on retry', async (t) => {
@@ -333,6 +432,9 @@ test('add skips a nested node_modules when the branch has no folder for it', (t)
 
   assert.equal(existsSync(join(dest, 'packages')), false);
   assert.ok(existsSync(join(dest, 'node_modules/pkg/cli.js')));
+  const [run] = readHistory(join(repo, '.git'));
+  assert.equal(run.full, false);
+  assert.match(run.reason, /1 skipped \(parent folder missing\)/);
 });
 
 test('hydrate fills a worktree made by plain git and keeps files already there', (t) => {
@@ -371,6 +473,9 @@ test('worktrees made at the same moment get different slots, and a removed one f
     [1, 2, 3, 4, 5].map((n) => run('node', [BIN, 'add', `agent-${n}`, '--no-install'], { cwd: repo })),
   );
   const slots = [1, 2, 3, 4, 5].map((n) => slot(join(root, `app-agent-${n}`)));
+  const runs = readHistory(join(repo, '.git'));
+  assert.equal(new Set(runs.map((run) => run.tree)).size, 5);
+  assert.ok(runs.every((run) => ['cloned', 'copied'].includes(run.result)));
 
   assert.deepEqual([...slots].sort(), [1, 2, 3, 4, 5]);
   assert.equal(slot(repo), 0);
@@ -556,6 +661,7 @@ test('hardlink mode shares node_modules files but never .env files or rewritten 
 
   const dest = add(repo, 'linked', { install: false, canClone: () => false });
 
+  assert.equal(readHistory(join(repo, '.git'))[0].result, 'linked');
   const inode = (root, path) => statSync(join(root, path)).ino;
   assert.equal(inode(dest, 'node_modules/pkg/cli.js'), inode(repo, 'node_modules/pkg/cli.js'));
   assert.ok(lstatSync(join(dest, 'node_modules/.bin/pkg')).isSymbolicLink());

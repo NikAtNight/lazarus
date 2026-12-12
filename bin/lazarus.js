@@ -2,10 +2,17 @@
 import { parseArgs } from 'node:util';
 import { add, dev, doctor, hydrate, init, list, port, remove, run } from '../lib/lazarus.js';
 import { gc, usage } from '../lib/storage.js';
+import { history, status } from '../lib/report.js';
 
 const USAGE = `Usage:
   lazarus init
-      Add a setup action to this checkout's t3.json.
+      Add setup and report actions to this checkout's t3.json.
+
+  lazarus status
+      Show the latest Lazarus result for each worktree.
+
+  lazarus history
+      Show recent setup runs and estimates for the last seven days.
 
   lazarus doctor
       Check the stack, dependencies and copy-on-write support.
@@ -93,6 +100,10 @@ try {
       gc(cwd, values.apply, console.log);
     } else if (command === 'usage') {
       usage(cwd, console.log);
+    } else if (command === 'status') {
+      status(cwd, console.log);
+    } else if (command === 'history') {
+      history(cwd, console.log);
     } else if (command === 'init') {
       console.log(init(cwd));
     } else if (command === 'doctor') {

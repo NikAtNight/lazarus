@@ -20,7 +20,9 @@ After cloning, lazarus compares the worktree's lockfile with the main checkout's
 
 `lazarus init` writes a project action with `runOnWorktreeCreate` set to true
 and `async` set to false. It keeps existing settings and refuses to replace a
-different setup action. Running it again leaves a matching action alone.
+different setup action. It also adds a manual **Lazarus report** action.
+Running it again adds any missing action and leaves matching actions alone.
+If only one of the 50 action slots is free, setup takes priority.
 
 `lazarus hydrate --t3` requires a linked checkout, a tracked root manifest
 and a supported lockfile. It compares the tracked package manifests, lockfiles,
@@ -32,6 +34,38 @@ The action skips installs, hard links, extra paths and environment files. Each
 dependency folder is prepared in the worktree's private Git directory, then
 renamed into place. A retry removes staging folders left by exited processes.
 It skips folders that already exist. It does not replace a stale installation.
+
+### Setup history
+
+When `add` or `hydrate` reaches dependency setup, Lazarus appends a start
+record and a result to `lazarus-history.jsonl` in the repository's shared Git
+directory. The file stays local and keeps entries after worktree removal.
+They never expire automatically. A run without a result is marked `unfinished`
+while it runs or after an interruption.
+If writing fails, setup continues with a warning. The records include the
+checkout folder name, time, command source, outcome, a short reason and file
+identifiers. They leave out environment values and installer output.
+
+`status` matches each checkout by its private Git directory's device, inode
+and creation time. A path alone could refer to a newer checkout. On filesystems
+without creation times, a reused inode can make this match ambiguous. `T3` means
+`hydrate --t3` received both `T3CODE_PROJECT_ROOT` and `T3CODE_WORKTREE_PATH`.
+Other invocations of that command appear as `manual --t3`. If T3 skips the
+action entirely, Lazarus has no attempt to record.
+
+`history` scans the main checkout's matching dependency folders on demand.
+It sums logical file sizes for successful clones and hard links, skipping
+top-level tool caches, symlinks and repeated hard links within each folder.
+Missing or replaced source folders leave the estimate unavailable. Edits
+within a folder, copy fallbacks, metadata and package manager stores can
+affect the actual savings. Repeated skips contribute no bytes.
+
+The seven-day summary counts every attempt started in that window. Setup
+time excludes Git checkout and the report's size scan. For the time comparison,
+Lazarus subtracts setup time from the local `lazarus.installMs` benchmark
+once per complete clone or hard link with a matching root lockfile.
+Partial runs, regular `--no-install` runs, copies, installs and retries that
+skipped folders don't qualify. A slower setup appears as time lost.
 
 ### Storage and cleanup
 

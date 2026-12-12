@@ -44,8 +44,9 @@ under Settings > Projects > Actions in T3 Code.
 * Set the command to `lazarus hydrate --t3`. The terminal needs a copy of this version of Lazarus on its path.
 * Enable **Run on worktree creation** and turn off asynchronous execution so new worktrees finish setup before the agent starts.
 * If you already have a setup action, put the command in that action before any step that uses dependencies. An unconditional `npm ci` would discard the clone.
+* Add a manual **Lazarus report** action with `lazarus status && lazarus history`. Leave **Run on worktree creation** off for this action.
 
-For a shared setup, run `lazarus init` in your checkout and import the action from
+For a shared setup, run `lazarus init` in your checkout and import both actions from
 the resulting `t3.json` in T3. Review the file before sharing it. Existing project
 overrides can take precedence. See the [T3 actions guide](https://t3.codes/docs/t3-json).
 
@@ -54,6 +55,22 @@ inputs on a copy-on-write disk. It skips the main checkout, existing folders,
 `.env` files and extra clone paths. It never starts an installer. If the inputs
 differ, install the dependencies for that branch yourself. T3 can skip setup on
 restricted agent launches. You can rerun the command inside the linked worktree.
+
+### Did Lazarus run?
+
+Choose **Lazarus report** in T3 or run these commands in any checkout.
+
+* `lazarus status` shows the latest attempt for each worktree. A retry that skips existing dependencies also shows the last clone or hard link. Older worktrees start with `no recorded run`.
+* `lazarus history` shows the last 20 attempts, then totals for the past seven days. A `T3` label means the setup command received both T3 project and worktree paths. Clicking the setup action yourself in T3 can produce the same label.
+
+The disk estimate compares cloned or hard-linked data with full copies at today's
+source sizes. It includes removed worktrees. Bun and pnpm may already share
+files across installs. Use `lazarus usage` to check what's shared now.
+
+Lazarus measures setup time. To estimate time saved, set the duration of a
+typical clean install in this repo. For example, if you measured 8.5 seconds,
+run `git config --local lazarus.installMs 8500`. Without that measurement the
+report shows `Time saved unknown`. See [how the report works](docs/how-it-works.md#setup-history).
 
 ## Disk space
 
@@ -100,7 +117,9 @@ Installs ran with `--ignore-scripts`, and nest needed `--legacy-peer-deps`.
 | `lazarus port` | Print this worktree's first port. |
 | `lazarus hydrate` | Clone into a worktree that something else created, like an editor. |
 | `lazarus hydrate --t3` | Prepare matching dependencies without copying environment files or running an installer. |
-| `lazarus init` | Add a blocking worktree setup action to the current checkout's `t3.json`. |
+| `lazarus init` | Add a blocking setup action and a manual report action to this checkout's `t3.json`. |
+| `lazarus status` | Show the latest setup result for each worktree. |
+| `lazarus history` | Show recent runs and totals for the past seven days. |
 | `lazarus doctor` | Check the main checkout, dependency inputs and copy-on-write support. |
 | `lazarus usage` | Estimate shared and distinct file data across worktrees. |
 | `lazarus gc [--apply]` | Preview old tool caches. Pass `--apply` to delete them. |
