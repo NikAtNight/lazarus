@@ -35,6 +35,38 @@ npm install -g lazarus
 3. In the new worktree, run `lazarus run -- pnpm dev`. The server gets the worktree's port in `PORT`.
 4. When you're done, `lazarus rm feature-x` stops its servers and removes it.
 
+## T3 Code
+
+Install the project's dependencies in the main checkout. Run `lazarus doctor` there to
+check the package manager and filesystem. For a local setup, add a project action
+under Settings > Projects > Actions in T3 Code.
+
+* Set the command to `lazarus hydrate --t3`. The terminal needs a copy of this version of Lazarus on its path.
+* Enable **Run on worktree creation** and turn off asynchronous execution so new worktrees finish setup before the agent starts.
+* If you already have a setup action, put the command in that action before any step that uses dependencies. An unconditional `npm ci` would discard the clone.
+
+For a shared setup, run `lazarus init` in your checkout and import the action from
+the resulting `t3.json` in T3. Review the file before sharing it. Existing project
+overrides can take precedence. See the [T3 actions guide](https://t3.codes/docs/t3-json).
+
+In T3 mode, Lazarus only clones ignored dependency folders with matching package
+inputs on a copy-on-write disk. It skips the main checkout, existing folders,
+`.env` files and extra clone paths. It never starts an installer. If the inputs
+differ, install the dependencies for that branch yourself. T3 can skip setup on
+restricted agent launches. You can rerun the command inside the linked worktree.
+
+## Disk space
+
+Run `lazarus usage` to see dependencies and build output across the repo's
+worktrees. A 500 MiB folder cloned into three worktrees can appear four times.
+Lazarus counts the data once when the files have matching APFS clone IDs or are hard links.
+The estimate excludes filesystem overhead and cannot detect partially shared files.
+
+Use `lazarus gc` to preview tool caches unused for 14 days. Stop active builds,
+review the paths, then use `lazarus gc --apply` to rescan and remove eligible
+caches. It leaves worktrees, branches, installed packages and native build products
+alone. See [storage and cleanup](docs/how-it-works.md#storage-and-cleanup) for the exact scope.
+
 ## How fast
 
 Each row starts from a shallow clone of a public repo with its packages already
@@ -67,6 +99,11 @@ Installs ran with `--ignore-scripts`, and nest needed `--legacy-peer-deps`.
 | `lazarus dev` | Run the `dev` command from `lazarus.json` on this worktree's port. |
 | `lazarus port` | Print this worktree's first port. |
 | `lazarus hydrate` | Clone into a worktree that something else created, like an editor. |
+| `lazarus hydrate --t3` | Prepare matching dependencies without copying environment files or running an installer. |
+| `lazarus init` | Add a blocking worktree setup action to the current checkout's `t3.json`. |
+| `lazarus doctor` | Check the main checkout, dependency inputs and copy-on-write support. |
+| `lazarus usage` | Estimate shared and distinct file data across worktrees. |
+| `lazarus gc [--apply]` | Preview old tool caches. Pass `--apply` to delete them. |
 
 ```
    BRANCH         PORT  SERVER  PATH
